@@ -8,7 +8,7 @@
         <div id="oracle-out-tab-connection" style="display:none">
               <div class="form-row">
                   <label for="node-input-server"><i class="fa fa-globe"></i> Server</label>
-                  <input type="text" id="node-input-server" type="oracle-server">
+                  <input type="text" id="node-input-server">
               </div>
 
               <br/>
@@ -66,7 +66,7 @@
         <div id="oracle-out-tab-results" style="display:none">
             <div class="form-row">
                 <label for="node-input-txaction"><i class="fa fa-exchange"></i> Transaction</label>
-                <select type="text" id="node-input-txaction" style="width: 270px;">
+                <select id="node-input-txaction" style="width: 270px;">
                     <option value="auto" selected>Auto-commit (standalone)</option>
                     <option value="begin">Begin Transaction (pass via msg._oracleTx)</option>
                     <option value="continue">Continue Transaction</option>
@@ -77,7 +77,7 @@
 
             <div class="form-row">
                 <label for="node-input-resultaction"><i class="fa fa-hand-o-right"></i> Action</label>
-                <select type="text" id="node-input-resultaction" style="width: 270px;">
+                <select id="node-input-resultaction" style="width: 270px;">
                     <option value="none">ignore query results</option>
                     <option value="single">send single query result message</option>
                     <option value="single-meta">send single message with metadata</option>
@@ -110,21 +110,25 @@
   <dl class="message-properties">
     <dt>payload <span class="property-type">array | object</span></dt>
     <dd>
-        If an array, the values are used as positional bind parameters for the query (e.g., <code>:1, :2</code>).
-        If an object, it can be used with <b>Field Mappings</b> to generate the parameter array.
+        If an array, values are used as positional bind parameters (e.g., <code>:1, :2</code>).
+        If an object, properties matching named binds in the SQL (e.g., <code>:name</code>) are bound automatically, or mapped to a positional array when <b>Field Mappings</b> is enabled.
     </dd>
-    <dt class="optional">query <span class="property-type">string | string[]</span></dt>
-    <dd>An SQL query or an array of SQL queries to execute sequentially in a single batch. If not provided, the query configured in the node's editor will be used.</dd>
-    <dt class="optional">bindVars <span class="property-type">object</span></dt>
+    <dt class="optional">query <span class="property-type">string | array</span></dt>
+    <dd>An SQL statement, a PL/SQL block, or an array of SQL strings or <code>{ sql, binds }</code> objects to execute sequentially on one connection. If omitted, the configured editor query is used.</dd>
+    <dt class="optional">bindVars <span class="property-type">object | array</span></dt>
     <dd>
-        For advanced use cases like stored procedures with <code>OUT</code> parameters. This object provides explicit bind definitions.
+        Explicit bind definitions (including <code>OUT</code> parameters) or shorthand key/value pairs (e.g., <code>{ id: 5 }</code>).
         <pre>msg.bindVars = {
     output: { dir: "BIND_OUT", type: "STRING" },
     input:  { dir: "BIND_IN", val: "my_value" }
 };</pre>
     </dd>
-    <dt class="optional">fieldMappings <span class="property-type">array</span></dt>
-    <dd>An array of strings used to map properties from an object in <code>msg.payload</code> to a positional array for binding.</dd>
+    <dt class="optional">txAction <span class="property-type">string</span></dt>
+    <dd>Override transaction mode: <code>auto</code>, <code>begin</code>, <code>continue</code>, <code>commit</code>, or <code>rollback</code>. Pass <code>msg.txTimeout</code> (ms) on <code>begin</code> to override the server default.</dd>
+    <dt class="optional">resultAction / resultSetLimit <span class="property-type">string / number</span></dt>
+    <dd>Override the configured result action or row limit (default 100). Single-message results set <code>msg.oracle.truncated</code> when more rows exist.</dd>
+    <dt class="optional">vectorAsArray <span class="property-type">boolean</span></dt>
+    <dd>Convert returned Oracle <code>VECTOR</code> typed arrays into plain JavaScript arrays.</dd>
   </dl>
 
   <h3>Outputs</h3>
@@ -159,16 +163,16 @@ msg.executeMany = true;
 // query: INSERT INTO t (id, name) VALUES (:id, :name)</pre>
 
   <h3>Transactions</h3>
-  <p>To execute multi-node atomic transactions across a flow, select <b>Begin Transaction</b> on the first node, <b>Continue Transaction</b> on intermediate nodes, and <b>Commit Transaction</b> on the final node. Wire error handling or a Catch node to a node configured with <b>Rollback Transaction</b>. Transactions pass an open connection handle on <code>msg._oracleTx</code> and include a 60-second safety rollback timer to guard against connection pool leaks.</p>
+  <p>To execute multi-node atomic transactions across a flow, select <b>Begin Transaction</b> on the first node, <b>Continue Transaction</b> on intermediate nodes, and <b>Commit Transaction</b> on the final node. Wire error handling or a Catch node to a node configured with <b>Rollback Transaction</b>. The server holds the connection in an internal registry keyed by <code>txId</code>; <code>msg._oracleTx</code> carries only serializable metadata (<code>txId</code>, <code>serverId</code>, <code>startedAt</code>) and expires after the configured timeout (default 60s).</p>
 
   <h3>Observability & Session Tracing</h3>
-  <p>Pass <code>msg.action</code>, <code>msg.module</code>, or <code>msg.clientId</code> to tag your statements in Oracle Database's <code>V$SESSION</code> and OCI Performance Hub. The node automatically includes these in the <code>msg.oracle</code> stats sidecar object.</p>
+  <p>Pass <code>msg.action</code>, <code>msg.module</code>, <code>msg.clientInfo</code>, or <code>msg.clientId</code> to tag your statements in Oracle Database's <code>V$SESSION</code> and OCI Performance Hub. Attributes are reset to empty strings on every checkout so pooled connections do not carry prior values. Compilation warnings are surfaced in <code>msg.oracle.warning</code>.</p>
 
   <h3>Oracle AI Database 23ai / 26ai Vectors</h3>
   <p>To bind vectors for AI similarity search (<code>VECTOR_DISTANCE</code>), pass a JavaScript <code>Float32Array</code> or <code>Float64Array</code> in <code>msg.payload</code> or <code>msg.bindVars</code>. The node automatically binds them as native Oracle <code>DB_TYPE_VECTOR</code>.</p>
 
-  <h3>Executing Scripts</h3>
+  <h3>Executing Multiple Statements</h3>
   <p>
-      The node executes a single SQL statement or a single PL/SQL block at a time. To run multiple DML statements (<code>INSERT</code>, <code>UPDATE</code>, etc.) as a single transaction, wrap them in a <code>BEGIN...END;</code> block. To run multiple sequential queries, chain multiple <b>oracledb</b> nodes together in your flow.
+      To run multiple DML statements atomically in one PL/SQL block, wrap them in <code>BEGIN...END;</code>. To run independent SQL statements or PL/SQL blocks sequentially on one connection, pass an array of SQL strings (or <code>{ sql, binds }</code> objects) in <code>msg.query</code>, or chain multiple <b>oracledb</b> nodes. Note that DDL statements commit implicitly in Oracle.
   </p>
 </script>

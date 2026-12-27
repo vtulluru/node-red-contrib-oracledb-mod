@@ -1,10 +1,10 @@
 {
     "name": "node-red-contrib-oracledb-mod",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "Node-RED oracle database nodes",
     "author": "Original Author: Ab Reitsma, Mod-version Maintainer: Vinay Tulluru",
     "license": "MIT",
-    "main": "index.js",
+    "main": "lib/oracledb.js",
     "scripts": {
         "build": "gulp build",
         "compile": "gulp compile",
@@ -44,29 +44,26 @@
     },
     "homepage": "https://github.com/vtulluru/node-red-contrib-oracledb-mod#readme",
     "dependencies": {
-        "object-resolve-path": "^1.1.1",
-        "oracledb": "^7.0.1"
+        "object-resolve-path": "^1.2.0",
+        "oracledb": "^26.2.0"
     },
     "devDependencies": {
         "@eslint/js": "^10.0.1",
         "@types/jquery": "^4.0.1",
         "@types/mocha": "^10.0.10",
-        "@types/node": "^26.5.1",
-        "@typescript-eslint/eslint-plugin": "^8.70.0",
-        "@typescript-eslint/parser": "^8.70.0",
+        "@types/node": "^26.6.12",
+        "@typescript-eslint/eslint-plugin": "^8.77.0",
+        "@typescript-eslint/parser": "^8.77.0",
         "@typescript/typescript6": "^6.0.2",
-        "chai": "^6.2.2",
-        "del": "^8.0.1",
-        "dotenv": "^17.4.2",
-        "eslint": "^10.10.0",
+        "chai": "^6.3.0",
+        "dotenv": "^18.0.10",
+        "eslint": "^10.17.0",
         "gulp": "^5.0.1",
         "gulp-cli": "^3.1.0",
         "gulp-concat": "^2.6.1",
-        "gulp-rename": "^2.1.0",
-        "merge2": "^1.4.1",
-        "mocha": "^12.0.1",
+        "mocha": "^12.0.3",
         "source-map-support": "^0.5.21",
-        "typescript": "^7.0.2"
+        "typescript": "^7.1.2"
     },
     "overrides": {
         "typescript": "$typescript"

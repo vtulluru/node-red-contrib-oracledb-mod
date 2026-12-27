@@ -71,10 +71,74 @@ RED.nodes.registerType("oracledb", {
           queryField.val(queryEditor.getSession().getValue());
         });
 
+        function isIdentChar(ch: string): boolean {
+            return (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") ||
+                (ch >= "0" && ch <= "9") || ch === "_" || ch === "$" || ch === "#";
+        }
+
+        function stripLiteralsAndComments(sql: string): string {
+            let out = "";
+            let i = 0;
+            const len = sql.length;
+            while (i < len) {
+                const ch = sql[i];
+                const next = i + 1 < len ? sql[i + 1] : "";
+                if (ch === "/" && next === "*") {
+                    const end = sql.indexOf("*/", i + 2);
+                    out += " ";
+                    i = end === -1 ? len : end + 2;
+                } else if (ch === "-" && next === "-") {
+                    const end = sql.indexOf("\n", i + 2);
+                    out += " ";
+                    i = end === -1 ? len : end + 1;
+                } else if (ch === "\"") {
+                    let j = i + 1;
+                    while (j < len) {
+                        if (sql[j] === "\"") {
+                            if (j + 1 < len && sql[j + 1] === "\"") { j += 2; continue; }
+                            j++;
+                            break;
+                        }
+                        j++;
+                    }
+                    out += sql.slice(i, j);
+                    i = j;
+                } else if ((ch === "q" || ch === "Q") && next === "'" && (i === 0 || !isIdentChar(sql[i - 1]))) {
+                    const delim = i + 2 < len ? sql[i + 2] : "";
+                    const closeDelim = delim === "[" ? "]" : delim === "{" ? "}" : delim === "<" ? ">" : delim === "(" ? ")" : delim;
+                    const end = closeDelim ? sql.indexOf(closeDelim + "'", i + 3) : -1;
+                    out += "''";
+                    i = end === -1 ? len : end + 2;
+                } else if ((ch === "n" || ch === "N") && (next === "q" || next === "Q") && i + 2 < len && sql[i + 2] === "'" && (i === 0 || !isIdentChar(sql[i - 1]))) {
+                    const delim = i + 3 < len ? sql[i + 3] : "";
+                    const closeDelim = delim === "[" ? "]" : delim === "{" ? "}" : delim === "<" ? ">" : delim === "(" ? ")" : delim;
+                    const end = closeDelim ? sql.indexOf(closeDelim + "'", i + 4) : -1;
+                    out += "''";
+                    i = end === -1 ? len : end + 2;
+                } else if (ch === "'") {
+                    let j = i + 1;
+                    while (j < len) {
+                        if (sql[j] === "'") {
+                            if (j + 1 < len && sql[j + 1] === "'") { j += 2; continue; }
+                            j++;
+                            break;
+                        }
+                        j++;
+                    }
+                    out += "''";
+                    i = j;
+                } else {
+                    out += ch;
+                    i++;
+                }
+            }
+            return out;
+        }
+
         function updateDetectedBinds() {
             const text = queryEditor.getSession().getValue() || "";
-            const cleanText = text.replace(/'(?:''|[^'])*'/g, "");
-            const regex = /:(\w+)/g;
+            const cleanText = stripLiteralsAndComments(text);
+            const regex = /:([\w$#]+)/g;
             const binds = new Set<string>();
             let m;
             while ((m = regex.exec(cleanText)) !== null) {
@@ -140,9 +204,18 @@ RED.nodes.registerType("oracledb", {
                 const header = $("<div style='padding: 4px 6px; cursor: pointer; display: flex; justify-content: space-between; align-items: center;'></div>");
                 const icon = $("<i class='fa fa-caret-right' style='width: 14px; color: #718096;'></i>");
                 const isView = (t.OBJECT_TYPE || "") === "VIEW";
-                const typeIcon = isView ? "<i class='fa fa-eye' style='color:#3182ce; margin-right:4px;'></i>" : "<i class='fa fa-table' style='color:#e53e3e; margin-right:4px;'></i>";
-                const label = $("<span></span>").append(icon).append(" " + typeIcon + "<b>" + t.OWNER + "</b>." + t.TABLE_NAME);
-                const tag = $("<span style='color:#718096; font-size:10px; background:#edf2f7; padding:1px 5px; border-radius:3px;'>" + (t.OBJECT_TYPE || "TABLE") + "</span>");
+                const typeIcon = isView
+                    ? $("<i class='fa fa-eye' style='color:#3182ce; margin-right:4px;'></i>")
+                    : $("<i class='fa fa-table' style='color:#e53e3e; margin-right:4px;'></i>");
+                const ownerEl = $("<b></b>").text(t.OWNER || "");
+                const label = $("<span></span>")
+                    .append(icon)
+                    .append(" ")
+                    .append(typeIcon)
+                    .append(ownerEl)
+                    .append(document.createTextNode("." + (t.TABLE_NAME || "")));
+                const tag = $("<span style='color:#718096; font-size:10px; background:#edf2f7; padding:1px 5px; border-radius:3px;'></span>")
+                    .text(t.OBJECT_TYPE || "TABLE");
                 header.append(label).append(tag);
 
                 header.hover(() => header.css("background", "#ebf8ff"), () => header.css("background", "transparent"));
@@ -161,20 +234,38 @@ RED.nodes.registerType("oracledb", {
                         if (!colsLoaded) {
                             colsBox.html("<span style='font-size:11px; color:#888;'><i class='fa fa-spinner fa-spin'></i> Loading columns...</span>");
                             const serverId = serverSelect.val();
-                            (<any>$).getJSON("oracle-server/" + serverId + "/columns", { owner: t.OWNER, table: t.TABLE_NAME }, (colData: any) => {
+                            (<any>$).getJSON("oracle-server/" + encodeURIComponent(String(serverId)) + "/columns", { owner: t.OWNER, table: t.TABLE_NAME }, (colData: any) => {
                                 colsLoaded = true;
                                 if (!colData || !colData.ok || !colData.columns || !colData.columns.length) {
                                     colsBox.html("<span style='font-size:11px; color:#999;'>No columns found</span>");
                                     return;
                                 }
+                                const quoteIdent = (name: string): string => {
+                                    const s = String(name || "");
+                                    return /^[A-Z][A-Z0-9_$#]*$/.test(s) ? s : "\"" + s.replace(/"/g, "\"\"") + "\"";
+                                };
+                                const qualifiedTable = quoteIdent(t.OWNER) + "." + quoteIdent(t.TABLE_NAME);
+                                const usedBinds = new Set<string>();
+                                const makeBindName = (col: string, idx: number): string => {
+                                    let base = String(col || "").toLowerCase().replace(/[^a-z0-9_$#]/g, "_").replace(/^_+|_+$/g, "");
+                                    if (!base || !/^[a-z]/.test(base)) base = "p_" + (base || idx);
+                                    let candidate = base;
+                                    let suffix = 1;
+                                    while (usedBinds.has(candidate)) {
+                                        candidate = base + "_" + suffix++;
+                                    }
+                                    usedBinds.add(candidate);
+                                    return ":" + candidate;
+                                };
+
                                 const cols: any[] = colData.columns;
-                                const colNames = cols.map((c: any) => c.COLUMN_NAME);
+                                const colNames = cols.map((c: any) => quoteIdent(c.COLUMN_NAME));
 
                                 const actionToolbar = $("<div style='margin-bottom: 6px; display: flex; gap: 4px; flex-wrap: wrap;'></div>");
                                 const btnSelectAll = $("<button type='button' class='red-ui-button red-ui-button-small' style='padding: 1px 6px; font-size: 10px;'><i class='fa fa-asterisk'></i> SELECT *</button>");
                                 btnSelectAll.on("click", (ev) => {
                                     ev.stopPropagation();
-                                    const q = "SELECT * FROM " + t.OWNER + "." + t.TABLE_NAME + " FETCH FIRST 100 ROWS ONLY";
+                                    const q = "SELECT * FROM " + qualifiedTable + " FETCH FIRST 100 ROWS ONLY";
                                     queryEditor.getSession().setValue(q);
                                     queryField.val(q);
                                     schemaPanel.hide();
@@ -183,20 +274,21 @@ RED.nodes.registerType("oracledb", {
                                 const btnSelectCols = $("<button type='button' class='red-ui-button red-ui-button-small' style='padding: 1px 6px; font-size: 10px;'><i class='fa fa-columns'></i> SELECT cols</button>");
                                 btnSelectCols.on("click", (ev) => {
                                     ev.stopPropagation();
-                                    const q = "SELECT " + colNames.join(", ") + "\nFROM " + t.OWNER + "." + t.TABLE_NAME + "\nFETCH FIRST 100 ROWS ONLY";
+                                    const q = "SELECT " + colNames.join(", ") + "\nFROM " + qualifiedTable + "\nFETCH FIRST 100 ROWS ONLY";
                                     queryEditor.getSession().setValue(q);
                                     queryField.val(q);
                                     schemaPanel.hide();
                                 });
 
                                 const insertableCols = cols.filter((c: any) => c.IDENTITY_COLUMN !== "YES" && c.VIRTUAL_COLUMN !== "YES");
-                                const insertNames = insertableCols.map((c: any) => c.COLUMN_NAME);
+                                const insertNames = insertableCols.map((c: any) => quoteIdent(c.COLUMN_NAME));
 
                                 const btnInsert = $("<button type='button' class='red-ui-button red-ui-button-small' style='padding: 1px 6px; font-size: 10px;'><i class='fa fa-pencil'></i> INSERT template</button>");
                                 btnInsert.on("click", (ev) => {
                                     ev.stopPropagation();
-                                    const binds = insertNames.map((c: string) => ":" + c.toLowerCase()).join(", ");
-                                    const q = "INSERT INTO " + t.OWNER + "." + t.TABLE_NAME + " (" + insertNames.join(", ") + ")\nVALUES (" + binds + ")";
+                                    usedBinds.clear();
+                                    const binds = insertableCols.map((c: any, idx: number) => makeBindName(c.COLUMN_NAME, idx)).join(", ");
+                                    const q = "INSERT INTO " + qualifiedTable + " (" + insertNames.join(", ") + ")\nVALUES (" + binds + ")";
                                     queryEditor.getSession().setValue(q);
                                     queryField.val(q);
                                     schemaPanel.hide();
@@ -212,7 +304,7 @@ RED.nodes.registerType("oracledb", {
                                     tdName.hover(() => tdName.css("text-decoration", "underline"), () => tdName.css("text-decoration", "none"));
                                     tdName.on("click", (ev) => {
                                         ev.stopPropagation();
-                                        queryEditor.insert(c.COLUMN_NAME);
+                                        queryEditor.insert(quoteIdent(c.COLUMN_NAME));
                                     });
 
                                     let typeStr = c.DATA_TYPE || "";
@@ -258,14 +350,21 @@ RED.nodes.registerType("oracledb", {
             const queryParams: any = {};
             if (schemaToFilter) queryParams.schema = schemaToFilter;
 
-            (<any>$).getJSON("oracle-server/" + serverId + "/tables", queryParams, (data: any) => {
+            (<any>$).getJSON("oracle-server/" + encodeURIComponent(String(serverId)) + "/tables", queryParams, (data: any) => {
                 if (!data || !data.ok) {
                     schemaStatus.text(data && data.error ? data.error : "Failed to load database schema.");
                     return;
                 }
 
-                // Display DB Name
-                schemaDbInfo.html("<i class='fa fa-database'></i> Database: <b>" + (data.dbName || "Oracle") + "</b>" + (data.currentSchema ? " <span style='color:#718096; font-weight:normal;'>(connected as " + data.currentSchema + ")</span>" : ""));
+                // Display DB Name safely without raw HTML interpolation
+                schemaDbInfo.empty()
+                    .append("<i class='fa fa-database'></i> Database: ")
+                    .append($("<b></b>").text(data.dbName || "Oracle"));
+                if (data.currentSchema) {
+                    schemaDbInfo.append(" ").append(
+                        $("<span style='color:#718096; font-weight:normal;'></span>").text("(connected as " + data.currentSchema + ")")
+                    );
+                }
 
                 // Populate Schemas dropdown if needed
                 if (data.schemas && data.schemas.length && schemaSelect.children().length <= 1) {

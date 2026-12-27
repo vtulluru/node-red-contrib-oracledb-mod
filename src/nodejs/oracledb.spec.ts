@@ -45,7 +45,7 @@ const REDmock: any = {
       node.status = () => { /* noop */ };
       node._emitter = new EventEmitter();
       node.on = (event: string, action: any) => node._emitter.on(event, action);
-      node.emit = (event: string, payload: any) => node._emitter.emit(event, payload);
+      node.emit = (event: string, ...args: any[]) => node._emitter.emit(event, ...args);
     },
     registerType: function (nodeName: string, constructor: any) { testNodes[nodeName] = constructor; },
     registerNode: function (id: string, node: any) { nodeRegistry[id] = node; },
@@ -708,8 +708,587 @@ describe("Live Database Tests (thin mode)", function () {
   });
 
   after(async function () {
-    if (serverNode && serverNode.pool) {
-      try { await serverNode.pool.close(0); } catch { /* ignore */ }
+    if (serverNode) {
+      await new Promise<void>(resolve => {
+        serverNode.emit("close", () => resolve());
+      });
+    }
+  });
+});
+
+// ---------- v1.1.0 REGRESSION TESTS (MOCKED DRIVER) ----------
+describe("v1.1.0 regression tests (mocked driver)", function () {
+  function makeMockServer(overrides: any = {}) {
+    const oracledb = require("oracledb");
+    const origCreatePool = oracledb.createPool;
+    const cfg = {
+      ...serverConfig,
+      id: overrides.id || "mock-srv-1",
+      maxretries: overrides.maxretries !== undefined ? overrides.maxretries : 0,
+      retrydelay: overrides.retrydelay !== undefined ? overrides.retrydelay : 10,
+      txtimeout: overrides.txtimeout !== undefined ? overrides.txtimeout : 60000
+    };
+    if (!overrides.allowCreatePool) {
+      // Prevent mocked unit tests from opening real DB pools in the background.
+      oracledb.createPool = () => new Promise(() => { /* never resolves in mock */ });
+    }
+    let srv: any;
+    try {
+      srv = new testNodes["oracle-server"](cfg);
+    } finally {
+      oracledb.createPool = origCreatePool;
+    }
+    if (overrides.id) srv.id = overrides.id;
+    if (!overrides.allowCreatePool) {
+      srv._connectInFlight = null;
+    }
+    srv._closing = false;
+    return srv;
+  }
+
+  function closeMockServer(srv: any) {
+    srv.pool = null;
+    srv.emit("close", () => { /* noop */ });
+  }
+
+  function makeFakeConnection(executeFn: any, extra: any = {}) {
+    return {
+      action: null as any,
+      module: null as any,
+      clientInfo: null as any,
+      clientId: null as any,
+      committed: 0,
+      rolledBack: 0,
+      closed: 0,
+      execute: executeFn,
+      executeMany: extra.executeMany || (() => Promise.resolve({ rowsAffected: 0 })),
+      commit: async function () { this.committed++; },
+      rollback: async function () { this.rolledBack++; },
+      close: async function () { this.closed++; }
+    };
+  }
+
+  it("preserves shorthand msg.bindVars values and vector casing variants", function (done) {
+    const queryNode = new testNodes["oracledb"]({
+      name: "Shorthand binds",
+      query: "SELECT :id, :label, :flag, :empty, :vec FROM DUAL",
+      server: "mock-server-id",
+      resultaction: "single"
+    });
+    queryNode.server = {
+      query: (_msg: any, _node: any, _q: any, bindVars: any) => {
+        expect(bindVars.id).to.equal(5);
+        expect(bindVars.label).to.equal("hello");
+        expect(bindVars.flag).to.equal(false);
+        expect(bindVars.empty).to.equal("");
+        expect(bindVars.vec.val).to.be.instanceOf(Float32Array);
+        expect(Array.from(bindVars.vec.val)).to.deep.equal([1, 2]);
+        done();
+      }
+    };
+    queryNode.emit("input", {
+      bindVars: {
+        id: 5,
+        label: "hello",
+        flag: false,
+        empty: "",
+        vec: { type: "vector", val: [1, 2] }
+      }
+    });
+  });
+
+  it("preserves semicolons for CREATE PROCEDURE/PACKAGE and strips for SELECT", async function () {
+    const seen: string[] = [];
+    const srv = makeMockServer();
+    const conn = makeFakeConnection(async (sql: string) => {
+      seen.push(sql);
+      return { rows: [] };
+    });
+    srv.pool = { getConnection: async () => conn };
+    try {
+      const qn = makeQueryNodeMock(() => { /* noop */ });
+      await srv.query({}, qn, "CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END p;", [], "single-meta", 100);
+      await srv.query({}, qn, "CREATE OR REPLACE PACKAGE pkg AS PROCEDURE x; END pkg;", [], "single-meta", 100);
+      await srv.query({}, qn, "SELECT 'begin end' FROM DUAL;", [], "single", 100);
+      expect(seen[0].endsWith(";")).to.equal(true);
+      expect(seen[1].endsWith(";")).to.equal(true);
+      expect(seen[2].endsWith(";")).to.equal(false);
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("emits serializable msg._oracleTx for tx + multi on DML and 0-row SELECT", async function () {
+    const srv = makeMockServer({ id: "tx-srv" });
+    const conn = makeFakeConnection(async (sql: string) => {
+      if (sql.startsWith("INSERT")) return { rowsAffected: 1 };
+      return {
+        resultSet: {
+          getRows: async () => [],
+          close: async () => { /* noop */ }
+        }
+      };
+    });
+    srv.pool = { getConnection: async () => conn };
+    try {
+      const sent1: any[] = [];
+      const qn1 = makeQueryNodeMock(m => sent1.push(m));
+      const msg1: any = {};
+      await srv.query(msg1, qn1, "INSERT INTO t VALUES (1)", [], "multi", 100, false, "begin");
+      expect(sent1).to.have.lengthOf(1);
+      expect(sent1[0]._oracleTx).to.have.all.keys("txId", "serverId", "startedAt");
+      expect(srv.transactions.size).to.equal(1);
+
+      const sent2: any[] = [];
+      const qn2 = makeQueryNodeMock(m => sent2.push(m));
+      await srv.query(msg1, qn2, "SELECT 1 FROM t WHERE 1=0", [], "multi", 100, false, "continue");
+      expect(sent2).to.have.lengthOf(1);
+      expect(sent2[0].payload).to.deep.equal([]);
+      expect(sent2[0]._oracleTx.txId).to.equal(sent1[0]._oracleTx.txId);
+
+      // Rollback cleanly
+      const sent3: any[] = [];
+      const qn3 = makeQueryNodeMock(m => sent3.push(m));
+      await srv.query(msg1, qn3, "", [], "multi", 100, false, "rollback");
+      expect(sent3).to.have.lengthOf(1);
+      expect(msg1._oracleTx).to.be.undefined;
+      expect(srv.transactions.size).to.equal(0);
+      expect(conn.rolledBack).to.equal(1);
+      expect(conn.closed).to.equal(1);
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("enforces transaction registry guards (nested begin, auto, busy, expired, close rollback)", async function () {
+    const srv = makeMockServer({ id: "guard-srv", txtimeout: 60000 });
+    const conn = makeFakeConnection(async () => ({ rows: [] }));
+    srv.pool = { getConnection: async () => conn };
+    try {
+      const msg: any = {};
+      const okNode = makeQueryNodeMock(() => { /* noop */ });
+      await srv.query(msg, okNode, "SELECT 1 FROM DUAL", [], "single", 100, false, "begin");
+      const txId = msg._oracleTx.txId;
+
+      const errors: string[] = [];
+      const warns: string[] = [];
+      const errNode = { ...makeQueryNodeMock(() => { /* noop */ }, e => errors.push(e)), warn: (w: string) => warns.push(w) };
+      await srv.query(msg, errNode, "SELECT 1 FROM DUAL", [], "single", 100, false, "begin");
+      expect(errors[0]).to.include("nested 'begin' refused");
+
+      await srv.query(msg, errNode, "SELECT 1 FROM DUAL", [], "single", 100, false, "auto");
+      expect(warns[0]).to.include("separate auto-commit connection");
+
+      srv.transactions.get(txId).busy = true;
+      await srv.query(msg, errNode, "SELECT 1 FROM DUAL", [], "single", 100, false, "continue");
+      expect(errors[1]).to.include("currently executing");
+      srv.transactions.get(txId).busy = false;
+
+      // Close rolls back and clears open tx (conn was also closed once by the separate auto query)
+      await new Promise<void>(resolve => srv.emit("close", () => resolve()));
+      expect(conn.rolledBack).to.equal(1);
+      expect(conn.closed).to.equal(2);
+      expect(srv.transactions.size).to.equal(0);
+
+      // Re-open pool to confirm expired/unknown tx error
+      srv._closing = false;
+      srv.pool = { getConnection: async () => conn };
+      await srv.query(msg, errNode, "SELECT 1 FROM DUAL", [], "single", 100, false, "continue");
+      expect(errors[2]).to.include("expired or is no longer active");
+      expect(msg._oracleTx).to.be.undefined;
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("filters named binds per statement, supports {sql, binds}, and rejects ambiguous positional arrays", async function () {
+    const calls: Array<{ sql: string; binds: any }> = [];
+    const srv = makeMockServer();
+    const conn = makeFakeConnection(async (sql: string, binds: any) => {
+      calls.push({ sql, binds });
+      return { rows: [{ OK: 1 }] };
+    });
+    srv.pool = { getConnection: async () => conn };
+    try {
+      const sent: any[] = [];
+      const qn = makeQueryNodeMock(m => sent.push(m));
+      await srv.query({}, qn, ["SELECT :a FROM DUAL;", "BEGIN :b := 1; END;"], { a: 1, b: 2 }, "single", 100, false, "auto");
+      expect(calls[0]).to.deep.equal({ sql: "SELECT :a FROM DUAL", binds: { a: 1 } });
+      expect(calls[1]).to.deep.equal({ sql: "BEGIN :b := 1; END;", binds: { b: 2 } });
+      expect(conn.committed).to.equal(1);
+
+      calls.length = 0;
+      await srv.query({}, qn, [{ sql: "SELECT :x FROM DUAL", binds: { x: 42 } }, { sql: "SELECT 1 FROM DUAL" }], {}, "single", 100, false, "auto");
+      expect(calls[0].binds).to.deep.equal({ x: 42 });
+      expect(calls[1].binds).to.deep.equal({});
+
+      const errors: string[] = [];
+      const errNode = makeQueryNodeMock(() => { /* noop */ }, e => errors.push(e));
+      await srv.query({}, errNode, ["SELECT :1 FROM DUAL", "SELECT :1 FROM DUAL"], [99], "single", 100, false, "auto");
+      expect(errors[0]).to.include("Ambiguous positional binds");
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("reports [statement index] and rolls back on array query error", async function () {
+    const srv = makeMockServer();
+    const conn = makeFakeConnection(async (sql: string) => {
+      if (sql.includes("BOOM")) throw new Error("ORA-00942: table or view does not exist");
+      return { rowsAffected: 1 };
+    });
+    srv.pool = { getConnection: async () => conn };
+    try {
+      const errors: string[] = [];
+      const errNode = makeQueryNodeMock(() => { /* noop */ }, e => errors.push(e));
+      await srv.query({}, errNode, ["INSERT INTO t VALUES (1)", "SELECT * FROM BOOM"], [], "single", 100, false, "auto");
+      expect(errors[0]).to.include("[statement 1]");
+      expect(conn.rolledBack).to.equal(1);
+      expect(conn.committed).to.equal(0);
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("retries getConnection on NJS-521, never retries NJS-040 or execute()", async function () {
+    const srv = makeMockServer({ maxretries: 2, retrydelay: 1 });
+    let getConnCalls = 0;
+    let execCalls = 0;
+    const conn = makeFakeConnection(async () => {
+      execCalls++;
+      throw new Error("NJS-500: connection terminated");
+    });
+    srv.pool = {
+      getConnection: async () => {
+        getConnCalls++;
+        if (getConnCalls === 1) throw new Error("NJS-521: connection EOF");
+        return conn;
+      }
+    };
+    try {
+      const errors: string[] = [];
+      const errNode = makeQueryNodeMock(() => { /* noop */ }, e => errors.push(e));
+      await srv.query({}, errNode, "SELECT 1 FROM DUAL", [], "single", 100, false, "auto");
+      expect(getConnCalls).to.equal(2);
+      expect(execCalls).to.equal(1);
+
+      let njs040Calls = 0;
+      srv.pool = {
+        connectionsInUse: 4,
+        connectionsOpen: 4,
+        getConnection: async () => {
+          njs040Calls++;
+          throw new Error("NJS-040: connection request timeout");
+        }
+      };
+      await srv.query({}, errNode, "SELECT 1 FROM DUAL", [], "single", 100, false, "auto");
+      expect(njs040Calls).to.equal(1);
+      expect(errors[1]).to.include("pool exhausted");
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("sets and resets V$SESSION tracing attributes without falling back to msg.user", async function () {
+    const srv = makeMockServer();
+    const conn = makeFakeConnection(async () => ({ rows: [] }));
+    srv.pool = { getConnection: async () => conn };
+    try {
+      const sent: any[] = [];
+      const qn = makeQueryNodeMock(m => sent.push(m));
+      await srv.query({ user: "alice", clientId: "cid-1", action: "act-1" }, qn, "SELECT 1 FROM DUAL", [], "single", 100, false, "auto");
+      expect(conn.action).to.equal("act-1");
+      expect(conn.clientId).to.equal("cid-1");
+      expect(conn.clientInfo).to.equal("");
+      expect(sent[0].oracle).to.not.have.property("clientInfo");
+      expect(sent[0].oracle.clientId).to.equal("cid-1");
+
+      // Next call without attrs clears them with ""
+      await srv.query({}, qn, "SELECT 1 FROM DUAL", [], "single", 100, false, "auto");
+      expect(conn.action).to.equal("");
+      expect(conn.clientId).to.equal("");
+      expect(conn.clientInfo).to.equal("");
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("sets msg.oracle.truncated, includes rows in single-meta, and surfaces result.warning", async function () {
+    const srv = makeMockServer();
+    const conn = makeFakeConnection(async (sql: string) => {
+      if (sql.includes("THREE")) return { rows: [{ N: 1 }, { N: 2 }, { N: 3 }], metaData: [{ name: "N" }] };
+      if (sql.includes("TWO")) return { rows: [{ N: 1 }, { N: 2 }], metaData: [{ name: "N" }], warning: new Error("ORA-24344: compilation warning") };
+      return { rows: [] };
+    });
+    srv.pool = { getConnection: async () => conn };
+    try {
+      const sent: any[] = [];
+      const warnings: string[] = [];
+      const qn = { ...makeQueryNodeMock(m => sent.push(m)), warn: (w: string) => warnings.push(w) };
+
+      await srv.query({}, qn, "SELECT THREE FROM DUAL", [], "single", 2, false, "auto");
+      expect(sent[0].payload).to.have.lengthOf(2);
+      expect(sent[0].oracle.truncated).to.equal(true);
+
+      await srv.query({}, qn, "SELECT TWO FROM DUAL", [], "single-meta", 2, false, "auto");
+      expect(sent[1].payload.rows).to.have.lengthOf(2);
+      expect(sent[1].oracle.truncated).to.equal(false);
+      expect(sent[1].oracle.warning).to.include("ORA-24344");
+      expect(warnings[0]).to.include("ORA-24344");
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("routes validation errors to port 2 in splitoutputs mode and honors (msg, send, done)", function (done) {
+    const srv = makeMockServer();
+    srv.pool = null;
+    const qn = new testNodes["oracledb"]({
+      name: "Split validation",
+      query: "SELECT 1 FROM DUAL",
+      server: "mock-server-id",
+      splitoutputs: true
+    });
+    qn.server = srv;
+    let sendOut: any = null;
+    qn.emit("input", { executeMany: true, query: ["SELECT 1 FROM DUAL"], payload: [] }, (out: any) => {
+      sendOut = out;
+    }, () => {
+      expect(Array.isArray(sendOut)).to.equal(true);
+      expect(sendOut[0]).to.be.null;
+      expect(sendOut[1].error).to.include("cannot be combined with an array");
+      closeMockServer(srv);
+      done();
+    });
+  });
+
+  it("detaches serverStatus listeners on OracleDb close", function () {
+    const emitter = new EventEmitter();
+    const srv = { pool: null, status: emitter };
+    REDmock.nodes.registerNode("listener-srv", srv);
+    const qn = new testNodes["oracledb"]({ name: "Listener node", server: "listener-srv" });
+    expect(emitter.listenerCount("connected")).to.equal(1);
+    qn.emit("close");
+    expect(emitter.listenerCount("connected")).to.equal(0);
+    expect(emitter.listenerCount("error")).to.equal(0);
+  });
+
+  it("refuses to silently initialize thick mode from /oracle-server/test", function (done) {
+    const handler = httpRoutes.post["/oracle-server/test"];
+    handler({ body: { usethickmode: true, instantclientpath: "/nonexistent" } }, {
+      json: (data: any) => {
+        expect(data.ok).to.equal(false);
+        expect(data.error).to.include("process-wide");
+        done();
+      }
+    });
+  });
+
+  it("closes late pool if oracle-server closes while createPool is in flight", async function () {
+    const oracledb = require("oracledb");
+    const origCreatePool = oracledb.createPool;
+    let resolvePool: any;
+    let lateClosed = 0;
+    oracledb.createPool = () => new Promise(resolve => { resolvePool = resolve; });
+    try {
+      const srv = makeMockServer({ allowCreatePool: true });
+      const closePromise = new Promise<void>(resolve => srv.emit("close", () => resolve()));
+      resolvePool({ close: async () => { lateClosed++; } });
+      await closePromise;
+      expect(lateClosed).to.equal(1);
+      expect(srv.pool).to.be.null;
+    } finally {
+      oracledb.createPool = origCreatePool;
+    }
+  });
+
+  it("rolls back and closes tx when begin + multi getRows() throws (blocker 1)", async function () {
+    const srv = makeMockServer({ id: "b1-srv" });
+    let rsClosed = 0;
+    const conn = makeFakeConnection(async () => ({
+      resultSet: {
+        getRows: async () => { throw new Error("ORA-01555: snapshot too old"); },
+        close: async () => { rsClosed++; }
+      }
+    }));
+    srv.pool = { getConnection: async () => conn };
+    try {
+      const msg: any = {};
+      const errors: string[] = [];
+      const qn = makeQueryNodeMock(() => { /* noop */ }, e => errors.push(e));
+      await srv.query(msg, qn, "SELECT 1 FROM DUAL", [], "multi", 10, false, "begin");
+      expect(errors[0]).to.include("ORA-01555");
+      expect(rsClosed).to.equal(1);
+      expect(conn.rolledBack).to.equal(1);
+      expect(conn.closed).to.equal(1);
+      expect(srv.transactions.size).to.equal(0);
+      expect(msg._oracleTx).to.be.undefined;
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("keeps tx busy until multi resultSet closes so downstream commit succeeds (blocker 2)", async function () {
+    const srv = makeMockServer({ id: "b2-srv" });
+    let rsClosed = false;
+    let calls = 0;
+    const conn = makeFakeConnection(async () => ({
+      resultSet: {
+        getRows: async () => {
+          calls++;
+          await new Promise(r => setTimeout(r, 5));
+          if (calls === 1) return [{ N: 1 }];
+          if (calls === 2) return [{ N: 2 }];
+          return [];
+        },
+        close: async () => { rsClosed = true; }
+      }
+    }));
+    srv.pool = { getConnection: async () => conn };
+    try {
+      const commitErrors: string[] = [];
+      let commitDone = false;
+      const beginErrors: string[] = [];
+      let chunks = 0;
+      let sawClosedBeforeSend = false;
+      let commitPromise: Promise<any> | null = null;
+      const beginNode = makeQueryNodeMock((outMsg: any) => {
+        chunks++;
+        if (chunks === 1) {
+          sawClosedBeforeSend = rsClosed;
+          const commitNode = makeQueryNodeMock(() => { commitDone = true; }, e => commitErrors.push(e));
+          commitPromise = srv.query(outMsg, commitNode, "", [], "none", 10, false, "commit");
+        }
+      }, e => beginErrors.push(e));
+      await srv.query({}, beginNode, "SELECT N FROM t", [], "multi", 1, false, "begin");
+      if (commitPromise) await commitPromise;
+      expect(sawClosedBeforeSend).to.equal(true);
+      expect(chunks).to.equal(2);
+      expect(beginErrors).to.have.lengthOf(0);
+      expect(commitErrors).to.have.lengthOf(0);
+      expect(commitDone).to.equal(true);
+      expect(conn.committed).to.equal(1);
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("handles q-quotes, quoted identifiers with apostrophes, $/ # binds, and case-insensitive keys (blocker 3)", async function () {
+    const calls: Array<{ sql: string; binds: any }> = [];
+    const srv = makeMockServer();
+    const conn = makeFakeConnection(async (sql: string, binds: any) => {
+      calls.push({ sql, binds });
+      return { rows: [] };
+    });
+    srv.pool = { getConnection: async () => conn };
+    try {
+      const qn = new testNodes["oracledb"]({
+        name: "Quote bind test",
+        usequery: true,
+        query: "UPDATE t SET a = q'[it's]', b = nq'!x'y!', \"it's\" = :ID WHERE c = :foo$bar#1 AND d = ':ignored'",
+        resultaction: "single",
+        server: "quote-srv"
+      });
+      qn.server = srv;
+      await new Promise<void>((resolve, reject) => {
+        qn.emit("input", { payload: { id: 7, ":FOO$BAR#1": "ok", ignored: "no" } }, () => resolve(), (e: any) => { if (e) reject(e); });
+      });
+      expect(calls[0].binds).to.deep.equal({ id: 7, "FOO$BAR#1": "ok" });
+
+      calls.length = 0;
+      await srv.query({}, makeQueryNodeMock(() => { /* noop */ }), [
+        "SELECT :ID FROM DUAL WHERE a = q'[it's]'",
+        "SELECT :TAG$1# FROM DUAL"
+      ], { id: 10, ":tag$1#": "v" }, "single", 10, false, "auto");
+      expect(calls[0].binds).to.deep.equal({ id: 10 });
+      expect(calls[1].binds).to.deep.equal({ ":tag$1#": "v" });
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("rejects invalid or non-string txAction and falls back on empty string (blocker 4)", async function () {
+    const srv = makeMockServer();
+    let execCalls = 0;
+    const conn = makeFakeConnection(async () => {
+      execCalls++;
+      return { rowsAffected: 1 };
+    });
+    srv.pool = { getConnection: async () => conn };
+    try {
+      const qn = new testNodes["oracledb"]({
+        name: "Bad txAction",
+        query: "INSERT INTO t VALUES (1)",
+        server: "tx-val-srv",
+        txaction: "auto",
+        splitoutputs: true
+      });
+      qn.server = srv;
+
+      const outs: any[] = [];
+      qn.emit("input", { txAction: "comit" }, (o: any) => outs.push(o), () => { /* noop */ });
+      qn.emit("input", { transaction: { business: true } }, (o: any) => outs.push(o), () => { /* noop */ });
+      expect(outs).to.have.lengthOf(2);
+      expect(outs[0][1].error).to.include("Invalid transaction action 'comit'");
+      expect(outs[1][1].error).to.include("Invalid transaction action");
+      expect(execCalls).to.equal(0);
+
+      // Empty string txAction falls back to node default ("auto")
+      await new Promise<void>(resolve => {
+        qn.emit("input", { txAction: "" }, () => { /* noop */ }, () => resolve());
+      });
+      expect(execCalls).to.equal(1);
+
+      // Direct server.query rejects unknown txAction without executing
+      const directErrors: string[] = [];
+      await srv.query({}, makeQueryNodeMock(() => { /* noop */ }, e => directErrors.push(e)), "INSERT INTO t VALUES (1)", [], "single", 10, false, "bogus");
+      expect(directErrors[0]).to.include("Invalid transaction action 'bogus'");
+      expect(execCalls).to.equal(1);
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("handles node.pool becoming null during getConnection retry without TypeError", async function () {
+    const srv = makeMockServer({ maxretries: 2, retrydelay: 10 });
+    srv.pool = {
+      getConnection: async () => {
+        setTimeout(() => { srv.pool = null; }, 2);
+        throw new Error("NJS-521: connection EOF");
+      }
+    };
+    try {
+      const errors: string[] = [];
+      await srv.query({}, makeQueryNodeMock(() => { /* noop */ }, e => errors.push(e)), "SELECT 1 FROM DUAL", [], "single", 10, false, "auto");
+      expect(errors[0]).to.include("Connection pool is not available");
+    } finally {
+      closeMockServer(srv);
+    }
+  });
+
+  it("ignores array msg.payload when chained into a statement with no bind placeholders", async function () {
+    const calls: Array<{ sql: string; binds: any }> = [];
+    const srv = makeMockServer();
+    const conn = makeFakeConnection(async (sql: string, binds: any) => {
+      calls.push({ sql, binds });
+      return { rowsAffected: 0 };
+    });
+    srv.pool = { getConnection: async () => conn };
+    try {
+      const qn = new testNodes["oracledb"]({
+        name: "No-bind DDL after SELECT",
+        usequery: true,
+        query: "DROP TABLE sample_tbl PURGE",
+        resultaction: "single-meta",
+        server: "nobind-srv"
+      });
+      qn.server = srv;
+      await new Promise<void>((resolve, reject) => {
+        qn.emit("input", { payload: [{ ID: 1, NAME: "alice" }] }, () => resolve(), (e: any) => { if (e) reject(e); });
+      });
+      expect(calls[0].binds).to.deep.equal([]);
+    } finally {
+      closeMockServer(srv);
     }
   });
 });

@@ -35,7 +35,7 @@
                 <input class="input-append-left" type="text" id="node-config-input-instantclientpath" placeholder="/path/to/instantclient">
             </div>
             <div class="form-row">
-                <label for="node-config-input-configdir" style="width: 150px;"><i class="fa fa-folder-o"></i> TNS_ADMIN</label>
+                <label for="node-config-input-configdir" style="width: 150px;"><i class="fa fa-folder-o"></i> Wallet / TNS_ADMIN</label>
                 <input class="input-append-left" type="text" id="node-config-input-configdir" placeholder="directory containing tnsnames.ora" style="width: 50%;">
                 <a href="#" id="oracle-configdir-edit" style="display:none; margin-left:8px;">Edit</a>
                 <span id="oracle-configdir-from-env" style="display:none; margin-left:8px; color:#888; font-size:0.85em;">(from $TNS_ADMIN)</span>
@@ -94,6 +94,10 @@
                 <label for="node-config-input-stmtcachesize" style="width: 150px;"><i class="fa fa-database"></i> Stmt Cache Size</label>
                 <input type="number" id="node-config-input-stmtcachesize" placeholder="30" style="width: 60px;">
             </div>
+            <div class="form-row">
+                <label for="node-config-input-txtimeout" style="width: 150px;"><i class="fa fa-hourglass-end"></i> Tx Timeout (ms)</label>
+                <input type="number" id="node-config-input-txtimeout" placeholder="60000" style="width: 80px;">
+            </div>
             <hr/>
             <h4>Retry on Transient Errors</h4>
             <div class="form-row">
@@ -141,7 +145,7 @@
         <dt>Thin (recommended)</dt>
         <dd>Pure-JS driver, no Oracle Instant Client install required. Works with Oracle 12.1+ servers, Autonomous Database (wallets), IAM tokens, LOBs, REF CURSOR.</dd>
         <dt>Thick</dt>
-        <dd>Required only for: Oracle 11g servers, Advanced Queuing (AQ), Continuous Query Notification (CQN), sharding. Needs Oracle Instant Client installed and an Instant Client Path set.</dd>
+        <dd>Process-wide mode (cannot be reverted without restarting Node-RED). Required only for Oracle 11g servers, native network encryption, or legacy AQ/CQN/sharding setups. Needs Oracle Instant Client installed and an Instant Client Path set.</dd>
     </dl>
 
     <h3>Wallet / Autonomous Database</h3>
@@ -159,8 +163,10 @@
         <dd>How long a query waits for a free connection before failing with NJS-040. Default 60000.</dd>
         <dt>Stmt Cache Size</dt>
         <dd>Number of prepared statements cached per connection. Default 30.</dd>
+        <dt>Tx Timeout (ms)</dt>
+        <dd>Safety timeout before an idle multi-node transaction is rolled back and its connection released. Default 60000.</dd>
     </dl>
 
     <h3>Retry on Transient Errors</h3>
-    <p>The node automatically retries on transient failures (NJS-003, NJS-040, ORA-03113, ORA-12541, ORA-12170, etc.) with exponential backoff. Set <b>Max Retries</b> to 0 to disable.</p>
+    <p><code>getConnection()</code> automatically retries transient connection errors (NJS-003, NJS-500, NJS-501, NJS-521, ORA-03113, ORA-12541, ORA-12170, etc.) with exponential backoff. Saturated-pool timeouts (NJS-040) and query executions are not retried. Set <b>Max Retries</b> to 0 to disable.</p>
 </script>

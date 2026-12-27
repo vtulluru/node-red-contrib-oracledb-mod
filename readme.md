@@ -15,6 +15,20 @@ This module provides a stable connection to Oracle, supporting queries, DML, sto
 
 ---
 
+## What's new in 1.1.0
+
+- **Server-Side Transaction Registry:** Open connections and rollback timers now live in a registry on `oracle-server` keyed by `txId`; `msg._oracleTx` carries only serializable metadata (`{ txId, serverId, startedAt }`) so Node-RED wire cloning works safely. Adds configurable **Tx Timeout (ms)** (`txtimeout`, default `60000`) and `msg.txTimeout` override, validates `txAction` strictly against `auto | begin | continue | commit | rollback`, holds transactions `busy` during `multi` result-set reads (use `single` inside transactions when possible), and guards against nested `begin`, concurrent use, wrong-server `txId`, and expired transactions. (A failing transaction node already auto-rolls back; `auto` on a message carrying an active transaction warns and runs on a separate connection.)
+- **Transaction + Default `multi` Fix:** `begin` / `continue` statements with no `resultSet` (DML, PL/SQL) or 0-row SELECTs now always emit a message carrying `msg._oracleTx` instead of stranding the transaction until timeout.
+- **Schema Explorer XSS Fix:** Database names, schemas, owners, table/view names, and object types are rendered safely with `.text()`, and `serverId` is URL-encoded.
+- **Array Query Hardening:** Supports `string[]` and `[{ sql, binds }]` entries, preserves semicolons for PL/SQL blocks, filters named binds case-insensitively per statement (including `$`/`#` and ignoring Oracle q-quotes and double-quoted identifiers), rejects ambiguous shared positional arrays (behavior change from 1.0.0) and `usemany` + array combinations, commits explicitly after the last statement (rolling back on error), and prefixes errors with `[statement i]`.
+- **Bind & PL/SQL Fixes:** Preserves shorthand `msg.bindVars` values (e.g. `{ id: 5 }`), recognizes `CREATE [OR REPLACE] PROCEDURE/FUNCTION/PACKAGE/TRIGGER/TYPE` blocks ending with `END name;`, ignores comments and string literals during PL/SQL and bind detection, and surfaces compilation warnings in `msg.oracle.warning`.
+- **Retry & Driver Honesty:** Retries run on `getConnection()` only (never `execute()` or `NJS-040`), with `NJS-521` added as transient. Driver mode reporting uses `oracledb.thin`, detects `NJS-090` / `NJS-118`, warns on process-wide Thick/Thin mismatches, and prevents `/oracle-server/test` from silently flipping the process into Thick mode.
+- **Pool & Node Lifecycle:** Supports Node-RED `(msg, send, done)` signature, routes early validation errors to Port 2 when `splitoutputs` is enabled, cleans up listeners/timers on close, closes late pools created during shutdown, and retries failed startup pool creation with backoff.
+- **Tracing, Truncation & Metadata:** Sets `action`, `module`, `clientInfo`, and `clientId` on every checkout (resetting with `""` when absent, including `/tables` and `/columns`), removes the implicit `msg.user` -> `clientInfo` fallback, adds `msg.oracle.truncated` for single-message queries, and includes `rows` in `single-meta` responses.
+- **Dependencies & Build:** Upgraded `oracledb` to `^26.2.0`, `typescript` to `^7.1.2`, `eslint` to `^10.17.0`, `mocha` to `^12.0.3`, `chai` to `^6.3.0`, `dotenv` to `^18.0.10`, `object-resolve-path` to `^1.2.0`, replaced `del` with built-in `fs.rmSync`, fixed `"main": "lib/oracledb.js"`, and stripped dangling `sourceMappingURL` comments from `lib/oracledb.html`.
+
+---
+
 ## What's new in 1.0.0
 
 - **Optional Dual Output Ports (Success vs. Error)** — toggle separate error output on the node. Port 1 emits successful query results while Port 2 emits query errors with `msg.error`, allowing direct routing to retry, fallback, or alerting flows without requiring a separate Catch node.
@@ -22,6 +36,7 @@ This module provides a stable connection to Oracle, supporting queries, DML, sto
 - **Live SQL Bind Auto-Detection** — real-time bind parameter badge in the query editor displays detected `:param` names as you type.
 - **Multi-Node Transaction Management** — atomic transactions across multiple flow nodes (`Begin`, `Continue`, `Commit`, `Rollback`) with auto-rollback safety timeout.
 - **Oracle 23ai / 26ai Native Vector Search** — automatic binding of JavaScript `Float32Array` / `Float64Array` as native `DB_TYPE_VECTOR` for AI similarity search.
+- **Dynamic Session Tracing** — tag statements with `msg.action`, `msg.module`, `msg.clientInfo`, and `msg.clientId` in Oracle `V$SESSION` / `SYS_CONTEXT` and `msg.oracle` stats.
 - **Interactive Schema & Field Explorer** — database hierarchy browser (Database → Schema → Object Type → Table/View → Columns) with smart `SELECT *`, `SELECT cols`, and `INSERT template` SQL generators.
 
   <p align="center">
@@ -63,10 +78,10 @@ This module provides a stable connection to Oracle, supporting queries, DML, sto
 | Use case | Mode |
 | --- | --- |
 | Oracle 12.1+, including Autonomous Database | **Thin** (default) — no install needed |
-| Oracle 11g servers | **Thick** |
-| Advanced Queuing (AQ), Continuous Query Notification (CQN), sharding | **Thick** |
+| Oracle 11g servers, native network encryption | **Thick** |
+| Legacy AQ / CQN / sharding setups | **Thick** |
 
-Switch via the **Driver Mode** dropdown in the oracle-server config. Only one mode can be active per Node-RED process, and switching from thin → thick requires a process restart.
+Switch via the **Driver Mode** dropdown in the oracle-server config. Only one mode can be active per Node-RED process (process-wide): switching from thin → thick requires a process restart if a thin connection was already opened, and **Test Connection** will not initialize thick mode on an uninitialized process.
 
 ## Wallet / Autonomous Database
 
@@ -91,10 +106,11 @@ All settings are on the Connection tab of the oracle-server config:
 | Idle Timeout (s) | 60 | Idle connection lifetime |
 | Queue Timeout (ms) | 60000 | How long a query waits for a free connection before failing with NJS-040 |
 | Stmt Cache Size | 30 | Prepared statements cached per connection |
+| Tx Timeout (ms) | 60000 | Idle timeout before an uncommitted multi-node transaction is rolled back and released |
 
 ## Retry on Transient Errors
 
-The node automatically retries failed `getConnection` / `execute` calls when the error is transient (network blip, ADB warming up, listener restart). Configurable per server config:
+The node automatically retries failed `getConnection()` calls when the error is transient (dropped connection, ADB warming up, listener restart, including `NJS-003`, `NJS-500`, `NJS-501`, `NJS-521`, `ORA-03113`, `ORA-03114`, `ORA-12170`, `ORA-12541`, `ORA-12537`, `ORA-12514`). Saturated-pool timeouts (`NJS-040`) and query executions (`execute` / `executeMany`) are not retried. Configurable per server config:
 
 - **Max Retries** (default 3, set 0 to disable)
 - **Initial Delay (ms)** (default 1000) — doubled each attempt, capped at 10s
@@ -123,10 +139,18 @@ Every successful result message carries a metadata sidecar that doesn't disturb 
 ```js
 msg.oracle = {
   durationMs: 23,
-  mode: "single",            // or "multi" | "single-meta" | "batch" | "none"
-  statementKind: "query",    // "query" | "ddl" | "plsql" | "insert" | "update" | "delete" | ...
+  mode: "single",            // "single" | "multi" | "single-meta" | "batch" | "array" | "none"
+  transaction: "auto",       // "auto" | "begin" | "continue" | "commit" | "rollback"
+  statementKind: "query",    // "query" | "ddl" | "plsql" | "batch" | "insert" | "update" | "delete" | ...
   rows: 1,                   // when applicable
-  rowsAffected: 5            // when applicable (DML, executeMany)
+  rowsAffected: 5,           // when applicable (DML, executeMany, array)
+  truncated: false,          // single / single-meta / array when rows exceeded resultSetLimit
+  statementsExecuted: 2,     // array mode only
+  warning: "ORA-24344: ...", // when Oracle returns a compilation warning
+  action: "order-entry",     // when set on msg
+  module: "orders-flow",     // node name or msg.module (default "node-red")
+  clientInfo: "...",         // when set on msg (no implicit msg.user fallback)
+  clientId: "..."            // when set on msg
 }
 ```
 
@@ -142,7 +166,7 @@ For streamed `multi` results, each chunk message also gets `chunkIndex` and `tot
 
   
 
-The rest of this section applies only if you need **Thick mode** (Oracle 11g, AQ, CQN, sharding). You **must** have the **Oracle Instant Client** libraries installed on the same machine that is running Node-RED.
+The rest of this section applies only if you need **Thick mode** (Oracle 11g, native network encryption, or legacy AQ/CQN/sharding). You **must** have the **Oracle Instant Client** libraries installed on the same machine that is running Node-RED.
 
   
 
@@ -180,17 +204,17 @@ npm  install  node-red-contrib-oracledb-mod
 
   
 
--  **Resilient Connection Pooling:** Automatically manages a pool of connections to handle idle timeouts, network disconnects, and database restarts, ensuring your flows are always ready.
+-  **Thin Mode Default & Wallet / ADB Support:** Works out of the box with Oracle 12.1+ and OCI Autonomous Database (no Instant Client required), with optional legacy Thick mode.
 
--  **Execute SQL and PL/SQL:** Run `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and anonymous PL/SQL blocks.
+-  **Resilient Connection Pooling:** Managed connection pool with configurable bounds, queue/idle timeouts, live Pool Stats panel, startup reconnect backoff, and `getConnection()` retry on transient errors.
 
--  **Stored Procedures & Functions:** Full support for calling stored procedures and functions with `IN`, `OUT`, and `INOUT` parameters using `msg.bindVars`.
+-  **Execute SQL, PL/SQL, Arrays & Batches:** Run `SELECT`, DML, DDL, anonymous and stored PL/SQL blocks (`CREATE PROCEDURE/FUNCTION/PACKAGE/TRIGGER/TYPE`), sequential `msg.query` arrays (`string[]` or `[{ sql, binds }]`), and `executeMany` batch operations.
 
--  **Flexible Result Handling:** Choose whether to get all rows at once, stream large result sets, or get metadata like the number of rows affected by a DML statement.
+-  **Multi-Node Transactions & Dual Output Ports:** Atomic `Begin`/`Continue`/`Commit`/`Rollback` across nodes using a server-side transaction registry with configurable safety timeout, plus optional separate error output port (`splitoutputs`).
 
--  **Configurable Connections:** Connect using Classic (`host:port/db`) or TNS Name, with configurable connection pool settings.
+-  **Vectors, Tracing & Schema Explorer:** Native `DB_TYPE_VECTOR` binding for Oracle 23ai/26ai, `V$SESSION` tracing (`action`, `module`, `clientInfo`, `clientId`), live `:bind` badge, and an in-editor Database/Schema/Table/Column explorer with SQL template generation.
 
--  **Built-in Examples:** Comes with an importable example flow for calling stored procedures.
+-  **Stored Procedures & Functions:** Full support for `IN`, `OUT`, and `INOUT` parameters using `msg.bindVars` (explicit specs or shorthand key/value pairs), plus an importable example flow.
 
   
 
@@ -206,15 +230,11 @@ This node configures the connection to your database. Using the **Connection Poo
 
   
 
--  **Connection Type:** Choose "Classic" for host/port/db or "TNS Name" for using a `tnsnames.ora` entry.
+-  **Driver Mode:** Thin (default, recommended) or Thick (process-wide legacy mode requiring Instant Client Path).
 
--  **Instant Client Path:** The local filesystem path to your Oracle Instant Client installation.
+-  **Connection Type & Wallet:** Choose "Classic" (`host:port/db`) or "TNS Name" (`tnsnames.ora` alias auto-populated from **Wallet / TNS_ADMIN** or `$TNS_ADMIN`), plus optional Wallet Location and Wallet Password credential.
 
--  **Connection Pool:**
-
--  **Min/Max Connections:** Control the size of the connection pool.
-
--  **Idle Timeout (s):** How long an idle connection can live in the pool before being terminated. This is key to preventing errors from firewalls closing idle connections.
+-  **Connection Pool & Retries:** Configure Min/Max Connections, Pool Increment, Idle Timeout (s), Queue Timeout (ms), Stmt Cache Size, Tx Timeout (ms), Max Retries, and Initial Delay (ms). Use **Test Connection** and **Pool Stats** to verify connectivity and track peak usage / active transactions.
 
   
 
@@ -232,13 +252,13 @@ This node executes the query and sends the results.
 
 **Use Case 1: Simple `SELECT` Query**
 
-- Set `msg.query` to `SELECT * FROM employees WHERE department_id = :1`.
+- Set `msg.query` to `SELECT * FROM employees WHERE department_id = :1` (or use named binds like `:dept_id` with `msg.payload = { dept_id: 50 }`; matching is case-insensitive and ignores quotes/comments).
 
-- Set `msg.payload` to `[50]`.
+- Set `msg.payload` to `[50]` (positional) or `{ dept_id: 50 }` (named).
 
 - Set the **Action** to `send single query result message`.
 
--  **Output:**  `msg.payload` will be an array of employee objects.
+-  **Output:**  `msg.payload` will be an array of employee objects (with `msg.oracle.truncated` indicating if more rows exceeded the row limit).
 
   
 
@@ -322,17 +342,18 @@ END;
 
 ### 2. For Sequential Queries
 
-  
+Pass an array of SQL strings or `{ sql, binds }` objects in `msg.query` to run them sequentially on a single connection (named binds are filtered per statement, PL/SQL semicolons are preserved, and `auto` mode commits after the last statement and rolls back on error - note DDL statements commit implicitly in Oracle). You can also chain multiple `oracledb` nodes in your flow.
 
-If you need to run multiple independent queries, especially `SELECT` statements, the standard Node-RED approach is to chain multiple `oracledb` nodes in your flow.
+**Example:**
 
-  
+```javascript
+msg.query = [
+  { sql: "INSERT INTO order_log (product_id) VALUES (:p_id)", binds: { p_id: 42 } },
+  { sql: "SELECT COUNT(*) AS CNT FROM order_log WHERE product_id = :p_id", binds: { p_id: 42 } }
+];
+```
 
-**Example Flow:**
-
-  
-
-`Inject` → `[ oracledb (SELECT from table A) ]` → `[ oracledb (SELECT from table B) ]` → `...`
+Or chain nodes: `Inject` → `[ oracledb (SELECT from table A) ]` → `[ oracledb (SELECT from table B) ]` → `...`
 
 ## Troubleshooting
 
@@ -365,9 +386,9 @@ END;
 ```
 
 **Best Practices**:
-- Always include semicolons with PL/SQL blocks: `BEGIN...END;`
-- Use `"single-meta"` result action for blocks with OUT parameters
-- Ensure proper bind variable configuration for IN/OUT parameters
+- Always include semicolons with PL/SQL blocks: `BEGIN...END;` or `CREATE OR REPLACE PROCEDURE p AS BEGIN ... END p;`
+- Use `"single-meta"` result action for blocks with `OUT` parameters (`single-meta` also includes `rows` in `1.1.0+`, and Oracle compilation warnings appear in `msg.oracle.warning`)
+- Ensure proper bind variable configuration for `IN`/`OUT` parameters (shorthand `msg.bindVars = { id: 5 }` is supported for simple `IN` values)
 
 ### Other Common Issues
 
@@ -376,15 +397,24 @@ END;
 - The module automatically handles this for SQL statements
 
 **ORA-01036: Illegal variable name/number**
-- Check your bind variable names match those in your query
-- Ensure bind variables are properly formatted in `msg.bindVars`
+- Check your bind variable names match those in your query (matching is case-insensitive, supports `$` and `#`, and ignores optional leading `:`)
+- For `msg.query` arrays with different binds per statement, named binds are filtered per statement or use `[{ sql, binds }]` entries
 
 **Connection Issues**
-- Verify Oracle Instant Client is properly installed and configured
+- For Thick mode, verify Oracle Instant Client is properly installed and remember Thick mode is process-wide (cannot be switched after a Thin connection exists without restarting Node-RED)
 - Check connection pool settings in the oracle-server node
 - Ensure your Oracle user has necessary privileges
 
 ## What's New
+### Version 1.1.0
+-   **Fixed:** Schema Explorer XSS and unencoded `serverId` requests.
+-   **Fixed:** Transaction + default `multi` action now emits `msg._oracleTx` on DML/PLSQL and 0-row SELECTs.
+-   **Fixed:** Shorthand `msg.bindVars` values, `CREATE PROCEDURE/PACKAGE` trailing semicolons, and `result.warning` surfacing.
+-   **Fixed:** Retries limited to `getConnection()` (added `NJS-521`, removed `NJS-040` and `execute` retries).
+-   **Added:** Server-side transaction registry with configurable `txtimeout`, `(msg, send, done)` signature, `splitoutputs` for validation errors, `[{ sql, binds }]` array queries, `msg.oracle.truncated`, `rows` in `single-meta`, honest Thick-mode detection, pool shutdown/reconnect handling, and reset-on-checkout tracing attributes (no `msg.user` fallback).
+-   **Upgraded:** Latest dependencies including `oracledb ^26.2.0`, `typescript ^7.1.2`, `eslint ^10.17.0`, `mocha ^12.0.3`, `chai ^6.3.0`, `dotenv ^18.0.10`, and `object-resolve-path ^1.2.0` (`del` replaced with `fs.rmSync`). Zero runtime vulnerabilities; 3 moderate dev-only advisories remain in `mocha -> glob/minimatch`.
+-   **CI/Docs:** Updated workflows to `npm ci`, Node 20/22/24, `actions/checkout@v7`, `actions/setup-node@v7`, and `github/codeql-action@v4`; removed unused GitHub Packages workflow; fixed `"main": "lib/oracledb.js"` and `.vscode/settings.json`.
+
 ### Version 1.0.0
 -   **Feature:** Optional Dual Output Ports (`splitoutputs`) for direct separation of Success vs Error messages without a Catch node.
 -   **Feature:** Sequential multi-query execution via `msg.query` array with unified results.

@@ -1,29 +1,29 @@
-const { src, dest, series, parallel, watch } = require('gulp');
+const { src, dest, series, parallel } = require('gulp');
 const concat = require('gulp-concat');
-const path = require('path');
+const fs = require('fs');
+const { Transform } = require('stream');
 const { exec } = require('child_process');
 const util = require('util');
 const execPromise = util.promisify(exec);
 
-const node_red_root = process.env.NODE_RED_ROOT;
-
-// A simple error handler for the 'watch' task
-function swallowError(error) {
-  console.error(error.toString());
-  this.emit('end');
-}
-
 // Cleans the build output directories
 async function clean() {
-  const del = await import('del');
-  return del.deleteSync(['coverage', 'transpiled', 'lib']);
+  for (const dir of ['coverage', 'transpiled', 'lib']) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 // Lints the backend TypeScript source files
 async function lint() {
-  const { stdout, stderr } = await execPromise('npx eslint src/nodejs/**/*.ts');
-  if (stdout) console.log(stdout);
-  if (stderr) console.error(stderr);
+  try {
+    const { stdout, stderr } = await execPromise('npx eslint "src/nodejs/**/*.ts"');
+    if (stdout) console.log(stdout);
+    if (stderr) console.error(stderr);
+  } catch (err) {
+    if (err.stdout) process.stdout.write(err.stdout);
+    if (err.stderr) process.stderr.write(err.stderr);
+    throw err;
+  }
 }
 
 // Compiles the backend TypeScript code (Node.js)
@@ -39,6 +39,20 @@ async function compileFrontend() {
 // Combines both compile tasks to run in parallel
 const compile = parallel(compileBackend, compileFrontend);
 
+// Strip sourceMappingURL comments so published lib/oracledb.html has no dangling .map refs
+function stripSourceMapComments() {
+  return new Transform({
+    objectMode: true,
+    transform(file, _enc, cb) {
+      if (file.isBuffer()) {
+        const cleaned = file.contents.toString('utf8').replace(/\r?\n?\/\/# sourceMappingURL=.*$/gm, '');
+        file.contents = Buffer.from(cleaned, 'utf8');
+      }
+      cb(null, file);
+    }
+  });
+}
+
 // Builds the final frontend HTML file for Node-RED
 function buildHtml() {
   return src([
@@ -48,6 +62,7 @@ function buildHtml() {
     'tools/concat/js_suffix.html'
   ])
     .pipe(concat('oracledb.html'))
+    .pipe(stripSourceMapComments())
     .pipe(dest('lib'));
 }
 

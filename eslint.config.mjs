@@ -3,7 +3,7 @@ const req = createRequire(import.meta.url);
 const Module = req("module");
 const originalRequire = Module.prototype.require;
 
-// TypeScript 7.0 uses a native Go binary for compilation (tsc) and defers the JS AST API to 7.1.
+// TypeScript 7.x uses a native Go binary for compilation (tsc) and does not yet expose the JS AST API.
 // Redirect typescript-eslint AST queries to @typescript/typescript6:
 Module.prototype.require = function (id) {
   if (id === "typescript") {

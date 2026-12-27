@@ -35,7 +35,7 @@
                 <input class="input-append-left" type="text" id="node-config-input-instantclientpath" placeholder="/path/to/instantclient">
             </div>
             <div class="form-row">
-                <label for="node-config-input-configdir" style="width: 150px;"><i class="fa fa-folder-o"></i> TNS_ADMIN</label>
+                <label for="node-config-input-configdir" style="width: 150px;"><i class="fa fa-folder-o"></i> Wallet / TNS_ADMIN</label>
                 <input class="input-append-left" type="text" id="node-config-input-configdir" placeholder="directory containing tnsnames.ora" style="width: 50%;">
                 <a href="#" id="oracle-configdir-edit" style="display:none; margin-left:8px;">Edit</a>
                 <span id="oracle-configdir-from-env" style="display:none; margin-left:8px; color:#888; font-size:0.85em;">(from $TNS_ADMIN)</span>
@@ -94,6 +94,10 @@
                 <label for="node-config-input-stmtcachesize" style="width: 150px;"><i class="fa fa-database"></i> Stmt Cache Size</label>
                 <input type="number" id="node-config-input-stmtcachesize" placeholder="30" style="width: 60px;">
             </div>
+            <div class="form-row">
+                <label for="node-config-input-txtimeout" style="width: 150px;"><i class="fa fa-hourglass-end"></i> Tx Timeout (ms)</label>
+                <input type="number" id="node-config-input-txtimeout" placeholder="60000" style="width: 80px;">
+            </div>
             <hr/>
             <h4>Retry on Transient Errors</h4>
             <div class="form-row">
@@ -141,7 +145,7 @@
         <dt>Thin (recommended)</dt>
         <dd>Pure-JS driver, no Oracle Instant Client install required. Works with Oracle 12.1+ servers, Autonomous Database (wallets), IAM tokens, LOBs, REF CURSOR.</dd>
         <dt>Thick</dt>
-        <dd>Required only for: Oracle 11g servers, Advanced Queuing (AQ), Continuous Query Notification (CQN), sharding. Needs Oracle Instant Client installed and an Instant Client Path set.</dd>
+        <dd>Process-wide mode (cannot be reverted without restarting Node-RED). Required only for Oracle 11g servers, native network encryption, or legacy AQ/CQN/sharding setups. Needs Oracle Instant Client installed and an Instant Client Path set.</dd>
     </dl>
 
     <h3>Wallet / Autonomous Database</h3>
@@ -159,10 +163,12 @@
         <dd>How long a query waits for a free connection before failing with NJS-040. Default 60000.</dd>
         <dt>Stmt Cache Size</dt>
         <dd>Number of prepared statements cached per connection. Default 30.</dd>
+        <dt>Tx Timeout (ms)</dt>
+        <dd>Safety timeout before an idle multi-node transaction is rolled back and its connection released. Default 60000.</dd>
     </dl>
 
     <h3>Retry on Transient Errors</h3>
-    <p>The node automatically retries on transient failures (NJS-003, NJS-040, ORA-03113, ORA-12541, ORA-12170, etc.) with exponential backoff. Set <b>Max Retries</b> to 0 to disable.</p>
+    <p><code>getConnection()</code> automatically retries transient connection errors (NJS-003, NJS-500, NJS-501, NJS-521, ORA-03113, ORA-12541, ORA-12170, etc.) with exponential backoff. Saturated-pool timeouts (NJS-040) and query executions are not retried. Set <b>Max Retries</b> to 0 to disable.</p>
 </script>
 
 <!-- OracleDB ----------------------------------------------------------------->
@@ -175,7 +181,7 @@
         <div id="oracle-out-tab-connection" style="display:none">
               <div class="form-row">
                   <label for="node-input-server"><i class="fa fa-globe"></i> Server</label>
-                  <input type="text" id="node-input-server" type="oracle-server">
+                  <input type="text" id="node-input-server">
               </div>
 
               <br/>
@@ -233,7 +239,7 @@
         <div id="oracle-out-tab-results" style="display:none">
             <div class="form-row">
                 <label for="node-input-txaction"><i class="fa fa-exchange"></i> Transaction</label>
-                <select type="text" id="node-input-txaction" style="width: 270px;">
+                <select id="node-input-txaction" style="width: 270px;">
                     <option value="auto" selected>Auto-commit (standalone)</option>
                     <option value="begin">Begin Transaction (pass via msg._oracleTx)</option>
                     <option value="continue">Continue Transaction</option>
@@ -244,7 +250,7 @@
 
             <div class="form-row">
                 <label for="node-input-resultaction"><i class="fa fa-hand-o-right"></i> Action</label>
-                <select type="text" id="node-input-resultaction" style="width: 270px;">
+                <select id="node-input-resultaction" style="width: 270px;">
                     <option value="none">ignore query results</option>
                     <option value="single">send single query result message</option>
                     <option value="single-meta">send single message with metadata</option>
@@ -277,21 +283,25 @@
   <dl class="message-properties">
     <dt>payload <span class="property-type">array | object</span></dt>
     <dd>
-        If an array, the values are used as positional bind parameters for the query (e.g., <code>:1, :2</code>).
-        If an object, it can be used with <b>Field Mappings</b> to generate the parameter array.
+        If an array, values are used as positional bind parameters (e.g., <code>:1, :2</code>).
+        If an object, properties matching named binds in the SQL (e.g., <code>:name</code>) are bound automatically, or mapped to a positional array when <b>Field Mappings</b> is enabled.
     </dd>
-    <dt class="optional">query <span class="property-type">string | string[]</span></dt>
-    <dd>An SQL query or an array of SQL queries to execute sequentially in a single batch. If not provided, the query configured in the node's editor will be used.</dd>
-    <dt class="optional">bindVars <span class="property-type">object</span></dt>
+    <dt class="optional">query <span class="property-type">string | array</span></dt>
+    <dd>An SQL statement, a PL/SQL block, or an array of SQL strings or <code>{ sql, binds }</code> objects to execute sequentially on one connection. If omitted, the configured editor query is used.</dd>
+    <dt class="optional">bindVars <span class="property-type">object | array</span></dt>
     <dd>
-        For advanced use cases like stored procedures with <code>OUT</code> parameters. This object provides explicit bind definitions.
+        Explicit bind definitions (including <code>OUT</code> parameters) or shorthand key/value pairs (e.g., <code>{ id: 5 }</code>).
         <pre>msg.bindVars = {
     output: { dir: "BIND_OUT", type: "STRING" },
     input:  { dir: "BIND_IN", val: "my_value" }
 };</pre>
     </dd>
-    <dt class="optional">fieldMappings <span class="property-type">array</span></dt>
-    <dd>An array of strings used to map properties from an object in <code>msg.payload</code> to a positional array for binding.</dd>
+    <dt class="optional">txAction <span class="property-type">string</span></dt>
+    <dd>Override transaction mode: <code>auto</code>, <code>begin</code>, <code>continue</code>, <code>commit</code>, or <code>rollback</code>. Pass <code>msg.txTimeout</code> (ms) on <code>begin</code> to override the server default.</dd>
+    <dt class="optional">resultAction / resultSetLimit <span class="property-type">string / number</span></dt>
+    <dd>Override the configured result action or row limit (default 100). Single-message results set <code>msg.oracle.truncated</code> when more rows exist.</dd>
+    <dt class="optional">vectorAsArray <span class="property-type">boolean</span></dt>
+    <dd>Convert returned Oracle <code>VECTOR</code> typed arrays into plain JavaScript arrays.</dd>
   </dl>
 
   <h3>Outputs</h3>
@@ -326,21 +336,22 @@ msg.executeMany = true;
 // query: INSERT INTO t (id, name) VALUES (:id, :name)</pre>
 
   <h3>Transactions</h3>
-  <p>To execute multi-node atomic transactions across a flow, select <b>Begin Transaction</b> on the first node, <b>Continue Transaction</b> on intermediate nodes, and <b>Commit Transaction</b> on the final node. Wire error handling or a Catch node to a node configured with <b>Rollback Transaction</b>. Transactions pass an open connection handle on <code>msg._oracleTx</code> and include a 60-second safety rollback timer to guard against connection pool leaks.</p>
+  <p>To execute multi-node atomic transactions across a flow, select <b>Begin Transaction</b> on the first node, <b>Continue Transaction</b> on intermediate nodes, and <b>Commit Transaction</b> on the final node. Wire error handling or a Catch node to a node configured with <b>Rollback Transaction</b>. The server holds the connection in an internal registry keyed by <code>txId</code>; <code>msg._oracleTx</code> carries only serializable metadata (<code>txId</code>, <code>serverId</code>, <code>startedAt</code>) and expires after the configured timeout (default 60s).</p>
 
   <h3>Observability & Session Tracing</h3>
-  <p>Pass <code>msg.action</code>, <code>msg.module</code>, or <code>msg.clientId</code> to tag your statements in Oracle Database's <code>V$SESSION</code> and OCI Performance Hub. The node automatically includes these in the <code>msg.oracle</code> stats sidecar object.</p>
+  <p>Pass <code>msg.action</code>, <code>msg.module</code>, <code>msg.clientInfo</code>, or <code>msg.clientId</code> to tag your statements in Oracle Database's <code>V$SESSION</code> and OCI Performance Hub. Attributes are reset to empty strings on every checkout so pooled connections do not carry prior values. Compilation warnings are surfaced in <code>msg.oracle.warning</code>.</p>
 
   <h3>Oracle AI Database 23ai / 26ai Vectors</h3>
   <p>To bind vectors for AI similarity search (<code>VECTOR_DISTANCE</code>), pass a JavaScript <code>Float32Array</code> or <code>Float64Array</code> in <code>msg.payload</code> or <code>msg.bindVars</code>. The node automatically binds them as native Oracle <code>DB_TYPE_VECTOR</code>.</p>
 
-  <h3>Executing Scripts</h3>
+  <h3>Executing Multiple Statements</h3>
   <p>
-      The node executes a single SQL statement or a single PL/SQL block at a time. To run multiple DML statements (<code>INSERT</code>, <code>UPDATE</code>, etc.) as a single transaction, wrap them in a <code>BEGIN...END;</code> block. To run multiple sequential queries, chain multiple <b>oracledb</b> nodes together in your flow.
+      To run multiple DML statements atomically in one PL/SQL block, wrap them in <code>BEGIN...END;</code>. To run independent SQL statements or PL/SQL blocks sequentially on one connection, pass an array of SQL strings (or <code>{ sql, binds }</code> objects) in <code>msg.query</code>, or chain multiple <b>oracledb</b> nodes. Note that DDL statements commit implicitly in Oracle.
   </p>
 </script>
 <script type="text/javascript">
 "use strict";
+//to do: Node RED type definitions
 //
 // -- oracle server --------------------------------------------------------------------------------
 //
@@ -363,6 +374,7 @@ RED.nodes.registerType("oracle-server", {
         pooltimeout: { value: 60, required: false, validate: RED.validators.number(true) },
         queuetimeout: { value: 60000, required: false, validate: RED.validators.number(true) },
         stmtcachesize: { value: 30, required: false, validate: RED.validators.number(true) },
+        txtimeout: { value: 60000, required: false, validate: RED.validators.number(true) },
         maxretries: { value: 3, required: false, validate: RED.validators.number(true) },
         retrydelay: { value: 1000, required: false, validate: RED.validators.number(true) },
     },
@@ -518,6 +530,10 @@ RED.nodes.registerType("oracle-server", {
                             lines.push("  ... +" + (data.schemaTotal - shown.length) + " more");
                         }
                     }
+                    if (data.warning) {
+                        lines.push("");
+                        lines.push("Warning: " + data.warning);
+                    }
                     $result.text(lines.join("\n")).show();
                 }
                 else {
@@ -560,6 +576,7 @@ RED.nodes.registerType("oracle-server", {
                     "Peak in-use      : " + s.peakConnectionsInUse + " / " + s.poolMax,
                     "Peak queued      : " + s.peakQueueLength,
                     "Tracking since   : " + (s.peakSince || "(pool not started)"),
+                    "Active txs       : " + (s.activeTransactions != null ? s.activeTransactions : 0),
                     "Gathered         : " + s.gatheredAt
                 ];
                 // Sizing hints
@@ -618,7 +635,6 @@ RED.nodes.registerType("oracle-server", {
             this._stopStatsTimer();
     }
 });
-//# sourceMappingURL=oracle-server.js.map
 "use strict";
 //
 // -- oracledb -------------------------------------------------------------------------------------
@@ -687,10 +703,84 @@ RED.nodes.registerType("oracledb", {
         queryEditor.getSession().on("change", function () {
             queryField.val(queryEditor.getSession().getValue());
         });
+        function isIdentChar(ch) {
+            return (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") ||
+                (ch >= "0" && ch <= "9") || ch === "_" || ch === "$" || ch === "#";
+        }
+        function stripLiteralsAndComments(sql) {
+            let out = "";
+            let i = 0;
+            const len = sql.length;
+            while (i < len) {
+                const ch = sql[i];
+                const next = i + 1 < len ? sql[i + 1] : "";
+                if (ch === "/" && next === "*") {
+                    const end = sql.indexOf("*/", i + 2);
+                    out += " ";
+                    i = end === -1 ? len : end + 2;
+                }
+                else if (ch === "-" && next === "-") {
+                    const end = sql.indexOf("\n", i + 2);
+                    out += " ";
+                    i = end === -1 ? len : end + 1;
+                }
+                else if (ch === "\"") {
+                    let j = i + 1;
+                    while (j < len) {
+                        if (sql[j] === "\"") {
+                            if (j + 1 < len && sql[j + 1] === "\"") {
+                                j += 2;
+                                continue;
+                            }
+                            j++;
+                            break;
+                        }
+                        j++;
+                    }
+                    out += sql.slice(i, j);
+                    i = j;
+                }
+                else if ((ch === "q" || ch === "Q") && next === "'" && (i === 0 || !isIdentChar(sql[i - 1]))) {
+                    const delim = i + 2 < len ? sql[i + 2] : "";
+                    const closeDelim = delim === "[" ? "]" : delim === "{" ? "}" : delim === "<" ? ">" : delim === "(" ? ")" : delim;
+                    const end = closeDelim ? sql.indexOf(closeDelim + "'", i + 3) : -1;
+                    out += "''";
+                    i = end === -1 ? len : end + 2;
+                }
+                else if ((ch === "n" || ch === "N") && (next === "q" || next === "Q") && i + 2 < len && sql[i + 2] === "'" && (i === 0 || !isIdentChar(sql[i - 1]))) {
+                    const delim = i + 3 < len ? sql[i + 3] : "";
+                    const closeDelim = delim === "[" ? "]" : delim === "{" ? "}" : delim === "<" ? ">" : delim === "(" ? ")" : delim;
+                    const end = closeDelim ? sql.indexOf(closeDelim + "'", i + 4) : -1;
+                    out += "''";
+                    i = end === -1 ? len : end + 2;
+                }
+                else if (ch === "'") {
+                    let j = i + 1;
+                    while (j < len) {
+                        if (sql[j] === "'") {
+                            if (j + 1 < len && sql[j + 1] === "'") {
+                                j += 2;
+                                continue;
+                            }
+                            j++;
+                            break;
+                        }
+                        j++;
+                    }
+                    out += "''";
+                    i = j;
+                }
+                else {
+                    out += ch;
+                    i++;
+                }
+            }
+            return out;
+        }
         function updateDetectedBinds() {
             const text = queryEditor.getSession().getValue() || "";
-            const cleanText = text.replace(/'(?:''|[^'])*'/g, "");
-            const regex = /:(\w+)/g;
+            const cleanText = stripLiteralsAndComments(text);
+            const regex = /:([\w$#]+)/g;
             const binds = new Set();
             let m;
             while ((m = regex.exec(cleanText)) !== null) {
@@ -753,9 +843,18 @@ RED.nodes.registerType("oracledb", {
                 const header = $("<div style='padding: 4px 6px; cursor: pointer; display: flex; justify-content: space-between; align-items: center;'></div>");
                 const icon = $("<i class='fa fa-caret-right' style='width: 14px; color: #718096;'></i>");
                 const isView = (t.OBJECT_TYPE || "") === "VIEW";
-                const typeIcon = isView ? "<i class='fa fa-eye' style='color:#3182ce; margin-right:4px;'></i>" : "<i class='fa fa-table' style='color:#e53e3e; margin-right:4px;'></i>";
-                const label = $("<span></span>").append(icon).append(" " + typeIcon + "<b>" + t.OWNER + "</b>." + t.TABLE_NAME);
-                const tag = $("<span style='color:#718096; font-size:10px; background:#edf2f7; padding:1px 5px; border-radius:3px;'>" + (t.OBJECT_TYPE || "TABLE") + "</span>");
+                const typeIcon = isView
+                    ? $("<i class='fa fa-eye' style='color:#3182ce; margin-right:4px;'></i>")
+                    : $("<i class='fa fa-table' style='color:#e53e3e; margin-right:4px;'></i>");
+                const ownerEl = $("<b></b>").text(t.OWNER || "");
+                const label = $("<span></span>")
+                    .append(icon)
+                    .append(" ")
+                    .append(typeIcon)
+                    .append(ownerEl)
+                    .append(document.createTextNode("." + (t.TABLE_NAME || "")));
+                const tag = $("<span style='color:#718096; font-size:10px; background:#edf2f7; padding:1px 5px; border-radius:3px;'></span>")
+                    .text(t.OBJECT_TYPE || "TABLE");
                 header.append(label).append(tag);
                 header.hover(() => header.css("background", "#ebf8ff"), () => header.css("background", "transparent"));
                 const colsBox = $("<div style='display:none; padding: 6px 10px 8px 18px; background: #fff; border-left: 2px solid #3182ce;'></div>");
@@ -772,19 +871,37 @@ RED.nodes.registerType("oracledb", {
                         if (!colsLoaded) {
                             colsBox.html("<span style='font-size:11px; color:#888;'><i class='fa fa-spinner fa-spin'></i> Loading columns...</span>");
                             const serverId = serverSelect.val();
-                            $.getJSON("oracle-server/" + serverId + "/columns", { owner: t.OWNER, table: t.TABLE_NAME }, (colData) => {
+                            $.getJSON("oracle-server/" + encodeURIComponent(String(serverId)) + "/columns", { owner: t.OWNER, table: t.TABLE_NAME }, (colData) => {
                                 colsLoaded = true;
                                 if (!colData || !colData.ok || !colData.columns || !colData.columns.length) {
                                     colsBox.html("<span style='font-size:11px; color:#999;'>No columns found</span>");
                                     return;
                                 }
+                                const quoteIdent = (name) => {
+                                    const s = String(name || "");
+                                    return /^[A-Z][A-Z0-9_$#]*$/.test(s) ? s : "\"" + s.replace(/"/g, "\"\"") + "\"";
+                                };
+                                const qualifiedTable = quoteIdent(t.OWNER) + "." + quoteIdent(t.TABLE_NAME);
+                                const usedBinds = new Set();
+                                const makeBindName = (col, idx) => {
+                                    let base = String(col || "").toLowerCase().replace(/[^a-z0-9_$#]/g, "_").replace(/^_+|_+$/g, "");
+                                    if (!base || !/^[a-z]/.test(base))
+                                        base = "p_" + (base || idx);
+                                    let candidate = base;
+                                    let suffix = 1;
+                                    while (usedBinds.has(candidate)) {
+                                        candidate = base + "_" + suffix++;
+                                    }
+                                    usedBinds.add(candidate);
+                                    return ":" + candidate;
+                                };
                                 const cols = colData.columns;
-                                const colNames = cols.map((c) => c.COLUMN_NAME);
+                                const colNames = cols.map((c) => quoteIdent(c.COLUMN_NAME));
                                 const actionToolbar = $("<div style='margin-bottom: 6px; display: flex; gap: 4px; flex-wrap: wrap;'></div>");
                                 const btnSelectAll = $("<button type='button' class='red-ui-button red-ui-button-small' style='padding: 1px 6px; font-size: 10px;'><i class='fa fa-asterisk'></i> SELECT *</button>");
                                 btnSelectAll.on("click", (ev) => {
                                     ev.stopPropagation();
-                                    const q = "SELECT * FROM " + t.OWNER + "." + t.TABLE_NAME + " FETCH FIRST 100 ROWS ONLY";
+                                    const q = "SELECT * FROM " + qualifiedTable + " FETCH FIRST 100 ROWS ONLY";
                                     queryEditor.getSession().setValue(q);
                                     queryField.val(q);
                                     schemaPanel.hide();
@@ -792,18 +909,19 @@ RED.nodes.registerType("oracledb", {
                                 const btnSelectCols = $("<button type='button' class='red-ui-button red-ui-button-small' style='padding: 1px 6px; font-size: 10px;'><i class='fa fa-columns'></i> SELECT cols</button>");
                                 btnSelectCols.on("click", (ev) => {
                                     ev.stopPropagation();
-                                    const q = "SELECT " + colNames.join(", ") + "\nFROM " + t.OWNER + "." + t.TABLE_NAME + "\nFETCH FIRST 100 ROWS ONLY";
+                                    const q = "SELECT " + colNames.join(", ") + "\nFROM " + qualifiedTable + "\nFETCH FIRST 100 ROWS ONLY";
                                     queryEditor.getSession().setValue(q);
                                     queryField.val(q);
                                     schemaPanel.hide();
                                 });
                                 const insertableCols = cols.filter((c) => c.IDENTITY_COLUMN !== "YES" && c.VIRTUAL_COLUMN !== "YES");
-                                const insertNames = insertableCols.map((c) => c.COLUMN_NAME);
+                                const insertNames = insertableCols.map((c) => quoteIdent(c.COLUMN_NAME));
                                 const btnInsert = $("<button type='button' class='red-ui-button red-ui-button-small' style='padding: 1px 6px; font-size: 10px;'><i class='fa fa-pencil'></i> INSERT template</button>");
                                 btnInsert.on("click", (ev) => {
                                     ev.stopPropagation();
-                                    const binds = insertNames.map((c) => ":" + c.toLowerCase()).join(", ");
-                                    const q = "INSERT INTO " + t.OWNER + "." + t.TABLE_NAME + " (" + insertNames.join(", ") + ")\nVALUES (" + binds + ")";
+                                    usedBinds.clear();
+                                    const binds = insertableCols.map((c, idx) => makeBindName(c.COLUMN_NAME, idx)).join(", ");
+                                    const q = "INSERT INTO " + qualifiedTable + " (" + insertNames.join(", ") + ")\nVALUES (" + binds + ")";
                                     queryEditor.getSession().setValue(q);
                                     queryField.val(q);
                                     schemaPanel.hide();
@@ -817,7 +935,7 @@ RED.nodes.registerType("oracledb", {
                                     tdName.hover(() => tdName.css("text-decoration", "underline"), () => tdName.css("text-decoration", "none"));
                                     tdName.on("click", (ev) => {
                                         ev.stopPropagation();
-                                        queryEditor.insert(c.COLUMN_NAME);
+                                        queryEditor.insert(quoteIdent(c.COLUMN_NAME));
                                     });
                                     let typeStr = c.DATA_TYPE || "";
                                     if (c.DATA_PRECISION) {
@@ -860,13 +978,18 @@ RED.nodes.registerType("oracledb", {
             const queryParams = {};
             if (schemaToFilter)
                 queryParams.schema = schemaToFilter;
-            $.getJSON("oracle-server/" + serverId + "/tables", queryParams, (data) => {
+            $.getJSON("oracle-server/" + encodeURIComponent(String(serverId)) + "/tables", queryParams, (data) => {
                 if (!data || !data.ok) {
                     schemaStatus.text(data && data.error ? data.error : "Failed to load database schema.");
                     return;
                 }
-                // Display DB Name
-                schemaDbInfo.html("<i class='fa fa-database'></i> Database: <b>" + (data.dbName || "Oracle") + "</b>" + (data.currentSchema ? " <span style='color:#718096; font-weight:normal;'>(connected as " + data.currentSchema + ")</span>" : ""));
+                // Display DB Name safely without raw HTML interpolation
+                schemaDbInfo.empty()
+                    .append("<i class='fa fa-database'></i> Database: ")
+                    .append($("<b></b>").text(data.dbName || "Oracle"));
+                if (data.currentSchema) {
+                    schemaDbInfo.append(" ").append($("<span style='color:#718096; font-weight:normal;'></span>").text("(connected as " + data.currentSchema + ")"));
+                }
                 // Populate Schemas dropdown if needed
                 if (data.schemas && data.schemas.length && schemaSelect.children().length <= 1) {
                     schemaSelect.empty().append("<option value=''>All Schemas (" + data.schemas.length + ")</option>");
@@ -981,5 +1104,4 @@ RED.nodes.registerType("oracledb", {
         this.outputs = this.splitoutputs ? 2 : 1;
     }
 });
-//# sourceMappingURL=oracledb.js.map
 </script>

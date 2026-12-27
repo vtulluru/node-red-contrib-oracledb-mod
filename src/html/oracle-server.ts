@@ -1,5 +1,4 @@
 //to do: Node RED type definitions
-declare var RED_CONFIG: any; // Keep this name to avoid global scope collision
 
 //
 // -- oracle server --------------------------------------------------------------------------------
@@ -23,6 +22,7 @@ RED.nodes.registerType("oracle-server", {
         pooltimeout: { value: 60, required: false, validate: RED.validators.number(true) },
         queuetimeout: { value: 60000, required: false, validate: RED.validators.number(true) },
         stmtcachesize: { value: 30, required: false, validate: RED.validators.number(true) },
+        txtimeout: { value: 60000, required: false, validate: RED.validators.number(true) },
         maxretries: { value: 3, required: false, validate: RED.validators.number(true) },
         retrydelay: { value: 1000, required: false, validate: RED.validators.number(true) },
     },
@@ -175,6 +175,10 @@ RED.nodes.registerType("oracle-server", {
                             lines.push("  ... +" + (data.schemaTotal - shown.length) + " more");
                         }
                     }
+                    if (data.warning) {
+                        lines.push("");
+                        lines.push("Warning: " + data.warning);
+                    }
                     $result.text(lines.join("\n")).show();
                 } else {
                     const tFail = data.timing && data.timing.totalMs != null ? ` (after ${data.timing.totalMs}ms)` : "";
@@ -213,6 +217,7 @@ RED.nodes.registerType("oracle-server", {
                     "Peak in-use      : " + s.peakConnectionsInUse + " / " + s.poolMax,
                     "Peak queued      : " + s.peakQueueLength,
                     "Tracking since   : " + (s.peakSince || "(pool not started)"),
+                    "Active txs       : " + (s.activeTransactions != null ? s.activeTransactions : 0),
                     "Gathered         : " + s.gatheredAt
                 ];
                 // Sizing hints
